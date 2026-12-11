@@ -44,6 +44,9 @@ PluginComponent {
 
     // show-status wording is not documented, so read it loosely and show it verbatim.
     readonly property bool clientEnabled: daemonUp && /enabled/i.test(statusText) && !/disabled/i.test(statusText)
+    // Neither word means stAgentCli never got an answer (it retries silently while the
+    // tunnel rebuilds after a network change), which says nothing about the client.
+    readonly property bool statusKnown: /enabled|disabled/i.test(statusText)
 
     // Under the steering switch: why it cannot move, else the client's own state,
     // which also covers the tenant turning steering off ("disabled by administrator").
@@ -54,7 +57,7 @@ PluginComponent {
     }
 
     readonly property color statusColor: {
-        if (!daemonUp)
+        if (!daemonUp || !statusKnown)
             return Theme.surfaceVariantText;
         return clientEnabled ? Theme.success : Theme.warning;
     }
@@ -64,6 +67,8 @@ PluginComponent {
             return "Checking…";
         if (!daemonUp)
             return "Off — the daemon is stopped";
+        if (!statusKnown)
+            return "Daemon running, client status unreadable — open again to retry";
         return clientEnabled ? "On" : "Daemon running, client not enabled";
     }
 
@@ -105,7 +110,10 @@ PluginComponent {
     Process {
         id: statusProcess
 
-        command: ["sh", "-c", "if systemctl is-active --quiet stagentd.service; then echo up; " + root.cli.join(" ") + " show-status 2>&1; echo @@NEXT@@; " + root.cli.join(" ") + " show-pa 2>&1; echo @@NEXT@@; " + root.cli.join(" ") + " show-config 2>&1; else echo down; fi"]
+        // timeout: stAgentCli retries forever while the daemon is busy, and a hung
+        // refresh would block every later one (refresh() skips while running).
+        readonly property string cliCmd: "timeout 15 " + root.cli.join(" ")
+        command: ["sh", "-c", "if systemctl is-active --quiet stagentd.service; then echo up; " + statusProcess.cliCmd + " show-status 2>&1; echo @@NEXT@@; " + statusProcess.cliCmd + " show-pa 2>&1; echo @@NEXT@@; " + statusProcess.cliCmd + " show-config 2>&1; else echo down; fi"]
         running: false
 
         stdout: StdioCollector {
@@ -121,6 +129,9 @@ PluginComponent {
             const email = /User Email:\s*(\S+)/.exec(parts[2] ?? "");
             root.userEmail = root.daemonUp && email ? email[1] : "";
             root.everChecked = true;
+            // Nothing else records what the CLI said; this lands in the dms journal.
+            if (root.daemonUp && !root.clientEnabled)
+                console.warn("[netskope] show-status:", JSON.stringify(root.statusText), "show-pa:", JSON.stringify(root.paText));
         }
     }
 
@@ -140,6 +151,7 @@ PluginComponent {
             root.busy = false;
             const out = root.clean(actionStdout.text + "\n" + actionStderr.text);
             root.actionOutput = out !== "" ? out : (exitCode === 0 ? "Done." : "Failed (exit " + exitCode + ").");
+            console.info("[netskope]", JSON.stringify(actionProcess.command.slice(-1)[0]), "exit", exitCode + ":", JSON.stringify(out));
             if (["enable", "disable"].includes(actionProcess.command[actionProcess.command.length - 1]))
                 root.steeringLocked = /not permitted by admin/i.test(out);
             root.refresh();
@@ -161,6 +173,29 @@ PluginComponent {
             }
             root.everChecked = true;
         }
+    }
+
+    // Re-read once the network settles after a change (undock, Wi-Fi swap). A read
+    // taken mid-change gets no answer and would otherwise stick until the popout is
+    // opened. Debounced, and only when not already green: address events also come
+    // from DHCP renewals and IPv6 lifetime refreshes, and every refresh resets NPA.
+    Process {
+        id: netMonitor
+
+        command: ["ip", "monitor", "address"]
+        running: true
+
+        stdout: SplitParser {
+            onRead: _ => netSettle.restart()
+        }
+    }
+
+    Timer {
+        id: netSettle
+
+        interval: 30000
+        onTriggered: if (root.daemonUp && !root.clientEnabled)
+            root.refresh()
     }
 
     // A full refresh is three stAgentCli calls, ~2s each, per bar: once at load, then
@@ -230,7 +265,8 @@ PluginComponent {
                         description: root.steeringDescription
                         descriptionColor: root.steeringLocked ? Theme.warning : Theme.surfaceVariantText
                         checked: root.clientEnabled
-                        enabled: !root.busy
+                        // Unknown reads as off; toggling it then would send a blind enable.
+                        enabled: !root.busy && root.statusKnown
                         visible: root.daemonUp
                         onToggled: checked => root.run(checked ? "Turning steering on" : "Turning steering off", root.cli.concat([checked ? "enable" : "disable"]))
                     }

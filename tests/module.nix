@@ -288,6 +288,9 @@ pkgs.testers.runNixOSTest {
         for d in ["/usr/bin", "/usr/sbin"]:
             machine.succeed(f"nsenter --mount --target {pid} test -x {d}/{tool}")
     machine.succeed(f"nsenter --mount --target {pid} /usr/sbin/ip -V")
+    # The client runs every tool via popen/system (/bin/sh -c), and /bin is now a
+    # symlink into the /usr the unit replaces: without sh there, every call fails.
+    machine.succeed(f"nsenter --mount --target {pid} /bin/sh -c '/usr/sbin/ip -V'")
 
     # Whether the flush then WORKS cannot be asserted here: this test runs a stub
     # daemon, and the failure mode lives entirely inside the real client's tool lookup.

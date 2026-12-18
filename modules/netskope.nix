@@ -74,6 +74,10 @@ let
   # does not exist here -- see the CA notes on stagentd.service.
   fhsTools = pkgs.runCommandLocal "netskope-fhs-tools" { } ''
     mkdir -p $out
+    # Every command runs through popen/system, i.e. /bin/sh -c. NixOS now makes /bin
+    # a symlink to usr/bin, so the tmpfs over /usr hides /bin/sh unless it is here;
+    # without it every call failed and nothing was steered (tunnel up, no rules).
+    ln -s ${config.environment.binsh} $out/sh
     # Steering: the client drives its TUN device with `ip route`/`ip rule` and
     # programs the mangle table.
     ln -s ${pkgs.iproute2}/bin/ip $out/ip
